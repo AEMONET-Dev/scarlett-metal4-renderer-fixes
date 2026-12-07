@@ -1,4 +1,10 @@
-# Scarlett Metal 4 Renderer Fixes (`VIctory` ARM64 Daemon Patch Series)
+# GTA VI on Apple Silicon Mac: VIctory Metal 4 Renderer Research
+
+Unofficial compatibility research for **GTA VI on Apple Silicon Mac**, focused on the ARM64 **VIctory / Wine / D3D12-on-Metal 4** rendering path.
+
+> **Project status:** This repository contains three renderer and synchronization patches plus engineering notes. A successful in-game first frame and end-to-end GTA VI gameplay on macOS have **not yet been confirmed**. This is not a standalone Mac port, launcher, or copy of the game.
+
+The benchmark figures below describe the documented VIctory renderer test runs; they do not establish that the full game is playable on a Mac.
 
 > **Language / 语言**: [English](#english) | [简体中文](#简体中文)
 
@@ -7,11 +13,22 @@
 <a id="english"></a>
 ## English
 
+### What this project is
+
+This project investigates the rendering compatibility work needed to run **GTA VI on Apple Silicon Mac** through VIctory's ARM64 D3D12-on-Metal 4 path. It publishes three original fixes for GPU queue synchronization, sparse tile mapping, and Wave64-on-Wave32 shader synchronization.
+
+- **Target:** GTA VI compatibility research on Apple Silicon and macOS
+- **Implementation area:** VIctory / Wine, D3D12 translation, and Metal 4
+- **Available here:** source patches and engineering documentation only
+- **Current milestone:** renderer-level fixes and measurements are documented; a successful GTA VI first frame and end-to-end gameplay on macOS are not yet verified
+
+This is an unofficial research project. It does not include GTA VI files, game assets, a macOS game port, or a ready-to-run installer.
+
 ### Overview
 
-This repository publishes an original, self-contained **3-patch series** developed and verified on **Apple Silicon (Apple M5 Max, macOS)** for the **VIctory** (`arm64-metal-daemon`) D3D12-on-Metal 4 translation layer.
+This repository publishes an original, self-contained **3-patch series** developed and tested on **Apple Silicon (Apple M5 Max, macOS)** for the **VIctory** (`arm64-metal-daemon`) D3D12-on-Metal 4 translation layer, as part of the work toward GTA VI compatibility on Mac.
 
-While running heavy next-gen Scarlett titles through VIctory's ARM64 Metal 4 daemon (`victory-metal-daemon` + `victory-d3d12` + `victory-gpu` + `victory-shader`), we hit four severe cross-scene rendering and stability bugs:
+During renderer testing with next-generation game workloads through VIctory's ARM64 Metal 4 daemon (`victory-metal-daemon` + `victory-d3d12` + `victory-gpu` + `victory-shader`), we identified four rendering and stability issues:
 1. **Cutscene freezes & garbled frames**: 261 premature `10s` GPU queue safety-valve misfires forcing Direct/Copy work past unsatisfied fences.
 2. **50–90 ms sparse remap stalls**: 810× `xmem::map_alias slow remap` pauses caused by `TilesQueue::wait_kicked` waiting `50 ms` before waking stalled MTL4 sparse updates.
 3. **Missing walls, misplaced outdoor geometry & disappearing character clothing**: out-of-order `MTL4CommandQueue` sparse tile mapping replays (`KICK_AGAIN`), missing async-to-sync tile ordering in `reserved.rs`, mixed unmap/map ordering and 2 GiB window registration races in `direct.rs`, plus 24× Daemon SHM OOMs under refused host copies.
@@ -95,11 +112,22 @@ This repo contains **only our original `.patch` files and engineering documentat
 <a id="简体中文"></a>
 ## 简体中文
 
-### 项目简介
+### GTA VI Mac 兼容性研究
 
-本仓库整理并公开了我们在 **Apple Silicon（Apple M5 Max，macOS）** 上，针对 **VIctory**（`arm64-metal-daemon`）的 D3D12-on-Metal 4 渲染与同步底座完成的 **3 份原创核心修复补丁**。
+本项目研究 **GTA VI 在 Apple Silicon Mac 上运行所需的图形兼容性工作**，重点是 VIctory / Wine 的 ARM64 D3D12-on-Metal 4 渲染链路。仓库公开三份 GPU 队列同步、稀疏页映射和 Wave64-on-Wave32 Shader 同步修复补丁及工程记录。
 
-在使用 VIctory 的 ARM64 Metal 4 Daemon（`victory-metal-daemon` + `victory-d3d12` + `victory-gpu` + `victory-shader`）运行大型次世代 Scarlett 渲染负载时，我们通过逐帧像素级视频流检测与双线源码审计，定位并根治了 4 类跨所有场景通用的底层缺陷：
+- **目标**：GTA VI 在 Apple Silicon 与 macOS 上的兼容性研究
+- **技术范围**：VIctory / Wine、D3D12 转译与 Metal 4
+- **仓库内容**：源码补丁与工程文档
+- **当前进度**：已记录渲染器层面的修复与测试数据；尚未确认 GTA VI 在 macOS 上成功显示首帧或实现端到端游戏运行
+
+这是非官方研究项目，不包含 GTA VI 游戏文件、游戏资产、完整 Mac 移植版或可直接运行的安装包。
+
+### 补丁说明
+
+本仓库整理并公开了我们在 **Apple Silicon（Apple M5 Max，macOS）** 上，针对 **VIctory**（`arm64-metal-daemon`）D3D12-on-Metal 4 渲染与同步底座完成的 **3 份原创核心修复补丁**，作为 GTA VI Mac 兼容性研究的一部分。
+
+在 VIctory 的 ARM64 Metal 4 Daemon（`victory-metal-daemon` + `victory-d3d12` + `victory-gpu` + `victory-shader`）渲染测试中，我们通过逐帧像素级视频流检测与源码审计，定位并修复了 4 类底层缺陷：
 1. **过场卡死与画面崩坏**：`10s` GPU 队列安全阀误触发 `261` 次，把仍在等 fence 的 Direct/Copy 工作强行越过栅栏提交，导致读取未就绪/脏资源；
 2. **高频 50–90 ms 稀疏重映射停顿**：`TilesQueue::wait_kicked` 默认等满 `50 ms` 才唤醒，引发 `810` 次 `xmem::map_alias slow remap` 阻塞；
 3. **室内双墙消失、室外错位几何体与人物服饰随机消失**：`MTL4CommandQueue` 的 `KICK_AGAIN` 在 `second_mtl4` 上静默乱序抢跑覆盖页表、`reserved.rs` 同步映射超车前序异步映射、`direct.rs` 混发 unmap/map 乱序与 2 GiB 窗口锁外注册丢页，以及 refused host copies 引发的 `24` 次 Daemon SHM OOM；
