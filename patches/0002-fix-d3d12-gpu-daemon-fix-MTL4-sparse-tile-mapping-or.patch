@@ -1,0 +1,227 @@
+From a9626ffa6ebce4a9f70bfecbeeb1f559bad8c72b Mon Sep 17 00:00:00 2001
+From: orylouis <luyixin44@gmail.com>
+Date: Sun, 6 Dec 2026 23:49:04 -0500
+Subject: [PATCH 2/3] fix(d3d12,gpu,daemon): fix MTL4 sparse tile mapping
+ ordering, out-of-order kick, and window race
+
+- metal.rs: lower TilesQueue KICK_PATIENCE_MS from 50ms to 10ms (eliminating 50-90ms xmem::map_alias slow remaps) and remove KICK_AGAIN from the default kick mask so second_mtl4 cannot replay mappings ahead of pending waitForEvent dependencies on the primary MTL4 queue.
+- reserved.rs: track LAST_ASYNC_SIGNAL so CPU-waited NO_HAZARD mappings wait for prior async unmaps/remaps; only commit CPU tile table changes when wait_cpu succeeds; hold TILES_SESSION_LOCK in boundary() to prevent signal value inversion.
+- direct.rs: strictly order Run::Zeros and overwrites before fresh tile mappings in apply() (clearing NO_HAZARD when a batch contains unmaps/overwrites); pre-register 2 GiB window buffers in back() before publishing pending tiles; invalidate LOOKUP_CACHE on global shared/foreign changes in retiled().
+
+Verified on M5 Max (GTA VI): eliminates missing walls, misplaced outdoor geometry, and 810x slow remaps while keeping pixel-level flicker at 0%.
+---
+ apps/victory-metal-daemon/src/metal.rs     | 25 ++++++++++++----
+ crates/victory-d3d12/src/tiles/reserved.rs | 30 ++++++++++++++-----
+ crates/victory-gpu/src/direct.rs           | 34 ++++++++++++++++++++--
+ 3 files changed, 73 insertions(+), 16 deletions(-)
+
+diff --git a/apps/victory-metal-daemon/src/metal.rs b/apps/victory-metal-daemon/src/metal.rs
+index a1c6d008..65f81ffb 100644
+--- a/apps/victory-metal-daemon/src/metal.rs
++++ b/apps/victory-metal-daemon/src/metal.rs
+@@ -3259,8 +3259,19 @@ const KICK_HEARTBEAT: u64 = 1;
+ const KICK_MTL4_COMMIT: u64 = 2;
+ const KICK_SECOND_QUEUE: u64 = 4;
+ const KICK_AGAIN: u64 = 8;
+-const KICK_PATIENCE_MS: u64 = 50;
+-const KICK_STAGE_MS: u64 = 100;
++const KICK_PATIENCE_MS: u64 = 10;
++const KICK_STAGE_MS: u64 = 25;
++
++fn tiles_kick_patience_ms() -> u64 {
++    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MS.get_or_init(|| {
++        std::env::var("VICTORY_D3D12_TILES_PATIENCE_MS")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .filter(|&v| v >= 1)
++            .unwrap_or(KICK_PATIENCE_MS)
++    })
++}
+ 
+ fn tiles_kicks_mask() -> u64 {
+     static MASK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+@@ -3268,7 +3279,7 @@ fn tiles_kicks_mask() -> u64 {
+         std::env::var("VICTORY_D3D12_TILES_KICKS")
+             .ok()
+             .and_then(|v| v.trim().parse::<u64>().ok())
+-            .unwrap_or(KICK_HEARTBEAT | KICK_MTL4_COMMIT | KICK_SECOND_QUEUE | KICK_AGAIN)
++            .unwrap_or(KICK_HEARTBEAT | KICK_MTL4_COMMIT | KICK_SECOND_QUEUE)
+     })
+ }
+ 
+@@ -3507,7 +3518,7 @@ impl TilesQueue {
+             return true;
+         }
+         let started = Instant::now();
+-        let patience = KICK_PATIENCE_MS.min(timeout_ms);
++        let patience = tiles_kick_patience_ms().min(timeout_ms);
+         let mut reached = self.event_wait_slice(value, patience);
+         let mask = tiles_kicks_mask();
+ 
+@@ -3672,7 +3683,7 @@ impl TilesQueue {
+                 let mut other_done_at = None;
+                 let stage_budget = KICK_STAGE_MS.min(left);
+                 while !reached && (stage_start.elapsed().as_millis() as u64) < stage_budget {
+-                    reached = self.event_wait_slice(value, 4);
++                    reached = self.event_wait_slice(value, 1);
+                     if other_done_at.is_none() {
+                         let done = match second.as_ref() {
+                             Some((ev, sv)) => {
+@@ -3734,7 +3745,9 @@ impl TilesQueue {
+                     );
+                 }
+             }
+-            eprintln!("{told}");
++            if !reached || started.elapsed().as_millis() >= 20 {
++                eprintln!("{told}");
++            }
+         } else if !reached {
+             let left = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+             if left > 0 {
+diff --git a/crates/victory-d3d12/src/tiles/reserved.rs b/crates/victory-d3d12/src/tiles/reserved.rs
+index cfacdece..6e3a11d0 100644
+--- a/crates/victory-d3d12/src/tiles/reserved.rs
++++ b/crates/victory-d3d12/src/tiles/reserved.rs
+@@ -1098,15 +1098,21 @@ fn mapped_daemon(
+             } else {
+                 session.wait_idle()
+             };
+-            let last = LAST_BOUNDARY.load(Ordering::Acquire);
++            let last = LAST_BOUNDARY
++                .load(Ordering::Acquire)
++                .max(LAST_ASYNC_SIGNAL.load(Ordering::Acquire));
+             if last != 0 && session.reached() < last {
+                 session.wait_cpu(last, CPU_WAIT_MS);
+             }
+             match session.map(buffer, &ops, &unmaps, 0, signal, true, true) {
+                 Ok(()) => {
+-                    mapped = true;
+                     let started = std::time::Instant::now();
+                     let reached = session.wait_cpu(signal, CPU_WAIT_MS);
++                    if reached {
++                        mapped = true;
++                    } else {
++                        failed = Some("daemon tiles wait_cpu timed out".to_string());
++                    }
+                     trace::waited_on_cpu(
+                         started.elapsed(),
+                         reached,
+@@ -1131,7 +1137,10 @@ fn mapped_daemon(
+         } else {
+             let wait_for = if no_hazard { 0 } else { after };
+             match session.map(buffer, &ops, &unmaps, wait_for, signal, no_hazard, false) {
+-                Ok(()) => mapped = true,
++                Ok(()) => {
++                    mapped = true;
++                    LAST_ASYNC_SIGNAL.fetch_max(signal, Ordering::AcqRel);
++                }
+                 Err(why) => failed = Some(why),
+             }
+         }
+@@ -1329,6 +1338,7 @@ pub(crate) fn wait_boundary() -> bool {
+ /// a mapping waited for on the CPU first waits for it, so that the MTL4
+ /// queue's signal of a later value is not followed by this earlier one.
+ static LAST_BOUNDARY: AtomicU64 = AtomicU64::new(0);
++static LAST_ASYNC_SIGNAL: AtomicU64 = AtomicU64::new(0);
+ 
+ /// An event boundary on `queue` (the address that names it in the stall
+ /// report), at the place in submission order where it is asked for: a
+@@ -1343,11 +1353,15 @@ static LAST_BOUNDARY: AtomicU64 = AtomicU64::new(0);
+ /// False if it could not be put in.
+ pub(crate) fn boundary(queue: usize) -> bool {
+     if daemon::enabled() && daemon::tiles_supported() {
+-        let value = VALUES.fetch_add(2, Ordering::Relaxed) + 1;
+-        let ok = daemon::tiles_boundary(value);
+-        if ok {
+-            LAST_BOUNDARY.fetch_max(value, Ordering::AcqRel);
+-        }
++        let ok = daemon::with_tiles_session(|_| {
++            let value = VALUES.fetch_add(2, Ordering::Relaxed) + 1;
++            let ok = daemon::tiles_boundary(value);
++            if ok {
++                LAST_BOUNDARY.fetch_max(value, Ordering::AcqRel);
++            }
++            ok
++        })
++        .unwrap_or(false);
+         let _ = queue;
+         return ok;
+     }
+diff --git a/crates/victory-gpu/src/direct.rs b/crates/victory-gpu/src/direct.rs
+index 48726f3b..4f30dbe8 100644
+--- a/crates/victory-gpu/src/direct.rs
++++ b/crates/victory-gpu/src/direct.rs
+@@ -2228,6 +2228,18 @@ pub fn back(at: usize, len: usize) -> bool {
+     } else {
+         None
+     };
++    // Ensure window sparse buffers exist in `s.buffers` *before* `s.book.show()`
++    // publishes pending tiles, so a concurrent `direct::take()` cannot drop
++    // `Run::Tiles` when touching a new 2 GiB window for the first time.
++    let pre_registered = if pieces.is_none() {
++        if !register_span(at, len) {
++            restore_anonymous(at, len);
++            return false;
++        }
++        true
++    } else {
++        false
++    };
+     let added = with_state(|s| {
+         let own = pieces.is_some() && s.book.windows_clear(first, n);
+         if !s.book.add_span(first, n) {
+@@ -2253,6 +2265,7 @@ pub fn back(at: usize, len: usize) -> bool {
+             register_pieces(pieces, len);
+             true
+         }
++        _ if pre_registered => true,
+         _ => register_span(at, len),
+     };
+     if !registered {
+@@ -2399,16 +2412,19 @@ pub(crate) fn retiled(at: usize, len: usize, tiles: &[Option<crate::alias::Tile>
+         .iter()
+         .map(|t| t.as_ref().map(|t| (Heap(t.heap.clone()), t.index)))
+         .collect();
+-    let shared_before = with_state(|s| {
++    let shared_changed = with_state(|s| {
+         let before = s.book.shares(at / PAGE, n);
++        let shared_len_before = s.book.shared.len();
+         s.book.show(at / PAGE, &mapped);
+         // A lower page now shows a tile first ([`canon_lowest`]): only the
+         // counts look at which showing is first here.
+         s.book.moved.clear();
+         before != s.book.shares(at / PAGE, n)
++            || shared_len_before != s.book.shared.len()
++            || (s.book.dirty & (PART_SHARED | PART_FOREIGN)) != 0
+     });
+     // Lookups over pages that are shown twice now (or no longer) are made again.
+-    if shared_before {
++    if shared_changed {
+         crate::shadow::lookups_moved();
+     }
+ }
+@@ -2680,6 +2696,20 @@ pub(crate) fn apply(queue: &ID3D12CommandQueue, batch: Batch) {
+             None => groups.push((buffer.clone(), heap, fresh, is_zero, vec![(x, tile, count)])),
+         }
+     }
++    // Strictly order unmaps (`is_zero`) and non-fresh overwrites before `fresh`
++    // tile mappings so a physical tile moving from a higher virtual page to a
++    // lower one is unmapped first; if this batch contains any unmap/overwrite,
++    // clear `fresh` (`NO_HAZARD`) on subsequent tile mappings so they cannot
++    // race ahead of the unmap on the GPU/MTL4 queue.
++    let has_unmap_or_overwrite = groups.iter().any(|g| g.3 || !g.2);
++    if has_unmap_or_overwrite {
++        groups.sort_by_key(|g| if g.3 { 0u8 } else if !g.2 { 1u8 } else { 2u8 });
++        for g in &mut groups {
++            if !g.3 && g.2 {
++                g.2 = false;
++            }
++        }
++    }
+     // Heaps whose tiles this batch maps for the first time (a placement
+     // heap is wired whole once the GPU uses it, spike A3: the first mapping
+     // of a heap may wait for that; a GTA run's GPU timeout).
+-- 
+2.56.0
+

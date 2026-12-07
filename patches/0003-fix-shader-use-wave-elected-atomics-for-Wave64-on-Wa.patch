@@ -1,0 +1,231 @@
+From 2791587a6c9387aa191749d7924a985e4a68221c Mon Sep 17 00:00:00 2001
+From: orylouis <luyixin44@gmail.com>
+Date: Sun, 6 Dec 2026 23:49:04 -0500
+Subject: [PATCH 3/3] fix(shader): use wave-elected atomics for
+ Wave64-on-Wave32 halves-meet
+
+- Replace non-atomic shared-memory loads/stores in half_meet (epoch, resolved, value) with atomic operations to prevent AIR/AGX reordering and stale reads.
+- Elect a single wave leader (waveIsFirstLane + waveReadLaneFirst.i32) in meet_start and meet_halves to eliminate 32x atomic bank contention and intra-wave split exits.
+- Align first_meet empty-EXEC fallback with first_lane_across, account for the 1-dword wave_ticket in LDS budget checks, and bump halves-meet cache keys to v2.
+---
+ crates/victory-gpu/src/shader_cache.rs       |   6 +-
+ crates/victory-shader/src/emit/lower/meet.rs | 129 +++++++++++++------
+ 2 files changed, 90 insertions(+), 45 deletions(-)
+
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index a668bc31..e5087000 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -445,13 +445,13 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
+             h.update(b"no halves rendezvous");
+         }
+         if first_meet {
+-            h.update(b"halves first-lane meets");
++            h.update(b"halves first-lane meets v2");
+         }
+         if reduce_meet {
+-            h.update(b"halves reduction meets");
++            h.update(b"halves reduction meets v2");
+         }
+         if wide_meet {
+-            h.update(b"halves wide meets");
++            h.update(b"halves wide meets v2");
+         }
+         if cap_barriers {
+             h.update(b"cap barriers refused");
+diff --git a/crates/victory-shader/src/emit/lower/meet.rs b/crates/victory-shader/src/emit/lower/meet.rs
+index bcbf22a4..99abc9ce 100644
+--- a/crates/victory-shader/src/emit/lower/meet.rs
++++ b/crates/victory-shader/src/emit/lower/meet.rs
+@@ -496,8 +496,8 @@ impl Lower<'_> {
+         layout.stride = word.next_multiple_of(32);
+         let group: u32 = self.s.threads.map_or(0, |t| t.iter().product());
+         let waves = group.div_ceil(64) * 2;
+-        // Room for these and for the barrier exchanges' words too.
+-        if self.s.lds_dwords + waves * layout.stride + waves > GROUP_SHARED_DWORDS {
++        // Room for these, for the barrier exchanges' words, and for the 1-dword wave_ticket.
++        if self.s.lds_dwords + waves * layout.stride + waves + 1 > GROUP_SHARED_DWORDS {
+             return;
+         }
+         self.meet_layout = layout;
+@@ -658,37 +658,54 @@ impl Lower<'_> {
+         let c = self.cur;
+         let base = self.meet_layout.region_base[r];
+         let looped = self.meet.as_ref().expect("laid out").regions[r].looped;
+-        let e = if looped {
+-            let p = self.meet_word(c, base, false);
+-            let old = self.s.m.load(c, p);
+-            let one = self.s.m.i32(1);
+-            let e = self.s.m.bin(c, Bin::Add, old, one);
+-            self.s.m.store(c, p, e);
+-            e
+-        } else {
+-            self.s.m.i32(1)
+-        };
+-        let k8 = self.s.m.i32(8);
+-        let tag = self.s.m.bin(c, Bin::Shl, e, k8);
+-        for site in self.meet_layout.region_sites[r].clone() {
+-            let w = self.meet_layout.slots[&site].word;
+-            let p = self.meet_word(c, w + 2, false);
+-            self.s.m.store(c, p, tag);
+-        }
+-        self.meet_fence(c);
+         let i32t = self.s.t.i32;
++        let i1t = self.s.t.i1;
+         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+         let branch = self.meet.as_ref().expect("laid out").regions[r].branch;
+         let here = self.lanes_here(branch);
+         let ballot = self
+             .s
+             .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[here]);
++        let leader = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+         self.s.flags |= flags::WAVE_OPS;
+         let lanes = self.s.m.extract(c, ballot, 0);
+         let n = self.unary_bits(c, 31, lanes);
+-        let count = self.s.m.bin(c, Bin::Or, tag, n);
+-        let p = self.meet_word(c, base + 1, false);
+-        self.s.m.atomic(c, Rmw::Xchg, p, count);
++
++        let work = self.s.m.new_block();
++        let done = self.s.m.new_block();
++        self.s.m.terminate(c, Term::CondBr(leader, work, done));
++
++        let e_work = if looped {
++            let p = self.meet_word(work, base, false);
++            let one = self.s.m.i32(1);
++            let old = self.s.m.atomic(work, Rmw::Add, p, one);
++            self.s.m.bin(work, Bin::Add, old, one)
++        } else {
++            self.s.m.i32(1)
++        };
++        let k8 = self.s.m.i32(8);
++        let tag = self.s.m.bin(work, Bin::Shl, e_work, k8);
++        for site in self.meet_layout.region_sites[r].clone() {
++            let w = self.meet_layout.slots[&site].word;
++            let p = self.meet_word(work, w + 2, false);
++            self.s.m.atomic(work, Rmw::Xchg, p, tag);
++        }
++        self.meet_fence(work);
++        let count = self.s.m.bin(work, Bin::Or, tag, n);
++        let p = self.meet_word(work, base + 1, false);
++        self.s.m.atomic(work, Rmw::Xchg, p, count);
++        self.s.m.terminate(work, Term::Br(done));
++
++        let e = if looped {
++            let zero = self.s.m.i32(0);
++            let e_phi = self.s.m.phi(done, i32t);
++            self.s.m.set_phi(e_phi, vec![(e_work, work), (zero, c)]);
++            self.s
++                .op(done, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[e_phi])
++        } else {
++            self.s.m.i32(1)
++        };
++        self.cur = done;
+         self.meet_epoch.insert(r, e);
+     }
+ 
+@@ -808,12 +825,14 @@ impl Lower<'_> {
+             }
+         };
+         let r = (|| {
+-            let (lo_here, _) = self.meet_halves(has, here, zero)?;
++            let (lo_here, hi_here) = self.meet_halves(has, here, zero)?;
+             let (lo, hi) = self.meet_halves(value, own, zero)?;
+             let c = self.cur;
+             let zero = self.s.m.i32(0);
+-            let lower = self.s.m.cmp(c, pred::NE, lo_here, zero);
+-            Ok(self.s.m.select(c, lower, lo, hi))
++            let no_lo = self.s.m.cmp(c, pred::EQ, lo_here, zero);
++            let has_hi = self.s.m.cmp(c, pred::NE, hi_here, zero);
++            let take_hi = self.s.m.bin(c, Bin::And, no_lo, has_hi);
++            Ok(self.s.m.select(c, take_hi, hi, lo))
+         })();
+         Some(r)
+     }
+@@ -881,12 +900,21 @@ impl Lower<'_> {
+         let count = self.meet_layout.region_base[slot.region] + 1;
+         let w = slot.word;
+         let i32t = self.s.t.i32;
++        let i1t = self.s.t.i1;
+         let c = self.cur;
+-        let value = self.meet_word(c, w + 1, false);
+-        self.s.m.store(c, value, own);
+-        self.meet_fence(c);
+-        let arrived = self.meet_word(c, w, false);
+-        self.s.m.atomic(c, Rmw::Xchg, arrived, e);
++        // Count active lanes here once across the wave so only the elected leader
++        // issues shared-memory atomics and spins (eliminates 32x atomic contention
++        // and intra-wave split exits).
++        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
++        let here = self.lanes_here(self.cur_ir);
++        let ballot = self
++            .s
++            .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[here]);
++        let leader = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
++        self.s.flags |= flags::WAVE_OPS;
++        let here_mask = self.s.m.extract(c, ballot, 0);
++        let n_here = self.unary_bits(c, 31, here_mask);
++
+         // A console wave with no upper half waits for nothing.
+         let group: u32 = self.s.threads.map_or(0, |t| t.iter().product());
+         let gone = if group.is_multiple_of(2 * HALF_LANES) {
+@@ -900,9 +928,20 @@ impl Lower<'_> {
+             let n = self.s.m.i32(group);
+             Some(self.s.m.cmp(c, pred::IUGE, first, n))
+         };
++
++        let pub_blk = self.s.m.new_block();
+         let head = self.s.m.new_block();
++        let read_blk = self.s.m.new_block();
+         let after = self.s.m.new_block();
+-        self.s.m.terminate(c, Term::Br(head));
++        self.s.m.terminate(c, Term::CondBr(leader, pub_blk, after));
++
++        let value = self.meet_word(pub_blk, w + 1, false);
++        self.s.m.atomic(pub_blk, Rmw::Xchg, value, own);
++        self.meet_fence(pub_blk);
++        let arrived = self.meet_word(pub_blk, w, false);
++        self.s.m.atomic(pub_blk, Rmw::Xchg, arrived, e);
++        self.s.m.terminate(pub_blk, Term::Br(head));
++
+         let spins = self.s.m.phi(head, i32t);
+         let zero = self.s.m.i32(0);
+         let p = self.meet_word(head, count, true);
+@@ -927,18 +966,24 @@ impl Lower<'_> {
+         if let Some(gone) = gone {
+             stop = self.s.m.bin(head, Bin::Or, stop, gone);
+         }
+-        self.s.m.terminate(head, Term::CondBr(stop, after, head));
+-        self.s.m.set_phi(spins, vec![(zero, c), (next, head)]);
+-        self.meet_fence(after);
+-        let p = self.meet_word(after, w + 1, true);
+-        let theirs = self.s.m.load(after, p);
+-        let theirs = self.s.m.select(after, got, theirs, missing);
++        self.s.m.terminate(head, Term::CondBr(stop, read_blk, head));
++        self.s.m.set_phi(spins, vec![(zero, pub_blk), (next, head)]);
++
++        self.meet_fence(read_blk);
++        let p = self.meet_word(read_blk, w + 1, true);
++        let theirs_raw = self.s.m.atomic(read_blk, Rmw::Or, p, zero);
++        let theirs_sel = self.s.m.select(read_blk, got, theirs_raw, missing);
+         // This half's lanes here are done with the site (predicated, those
+         // whose path is through the block).
+-        let p = self.meet_word(after, w + 2, false);
+-        let here = self.lanes_here(self.cur_ir);
+-        let here = self.s.m.select(after, here, one, zero);
+-        self.s.m.atomic(after, Rmw::Add, p, here);
++        let p = self.meet_word(read_blk, w + 2, false);
++        self.s.m.atomic(read_blk, Rmw::Add, p, n_here);
++        self.s.m.terminate(read_blk, Term::Br(after));
++
++        let theirs_phi = self.s.m.phi(after, i32t);
++        self.s.m.set_phi(theirs_phi, vec![(theirs_sel, read_blk), (zero, c)]);
++        let theirs = self
++            .s
++            .op(after, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[theirs_phi]);
+         self.cur = after;
+         let f = self.relabelled_flat();
+         let k5 = self.s.m.i32(5);
+-- 
+2.56.0
+

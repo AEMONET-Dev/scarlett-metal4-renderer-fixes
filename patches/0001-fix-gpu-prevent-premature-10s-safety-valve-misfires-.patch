@@ -1,0 +1,156 @@
+From 56603a2fba0eb6f88f35ae34dc3542ee47f6fc6a Mon Sep 17 00:00:00 2001
+From: orylouis <luyixin44@gmail.com>
+Date: Sun, 6 Dec 2026 23:49:04 -0500
+Subject: [PATCH 1/3] fix(gpu): prevent premature 10s safety-valve misfires on
+ ready or waitless work
+
+- Ignore entries with empty wait lists in Hold::force_older_than (with unit test).
+- In pump_unlocked and pump_work, drain ready work before checking the 10s safety valve so queued Direct/Copy batches are never forced past unsatisfied fences during transient stalls.
+
+Verified on M5 Max (GTA VI Act 1): safety-valve misfires dropped from 261 to 0.
+---
+ crates/victory-gpu/src/hold.rs  |  8 ++++
+ crates/victory-gpu/src/queue.rs | 66 ++++++++++++++++++++++++++-------
+ 2 files changed, 60 insertions(+), 14 deletions(-)
+
+diff --git a/crates/victory-gpu/src/hold.rs b/crates/victory-gpu/src/hold.rs
+index 3c095339..93933858 100644
+--- a/crates/victory-gpu/src/hold.rs
++++ b/crates/victory-gpu/src/hold.rs
+@@ -996,6 +996,7 @@ impl<S> Held<S> {
+         let mut forced = Vec::new();
+         for (q, items) in &mut self.queues {
+             if let Some((Item::Segment(_, waits), since, _)) = items.front_mut()
++                && !waits.is_empty()
+                 && since.elapsed() >= limit
+             {
+                 forced.push((*q, std::mem::take(waits)));
+@@ -1443,6 +1444,13 @@ mod tests {
+         assert_eq!(fake.borrow().log, ["run: stuck"]);
+     }
+ 
++    #[test]
++    fn the_valve_ignores_empty_waits() {
++        let mut held = Held::default();
++        held.push(0, Item::Segment("ready", Vec::new()));
++        assert!(held.force_older_than(Duration::ZERO).is_empty());
++    }
++
+     #[test]
+     fn batch_flags_and_can_join_enforce_phase_hazards_and_caps() {
+         let clean = BatchFlags::default();
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index 792dfdaa..4ef27032 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -486,14 +486,6 @@ fn pump_ready_under_drain(why: Why) -> bool {
+             if held.is_empty() {
+                 (None, None, None)
+             } else {
+-                for (queue, waits) in held.force_older_than(VALVE) {
+-                    account().forced += 1;
+-                    tracing::warn!(
+-                        queue = kind(queue),
+-                        ?waits,
+-                        "held work runs without its waits after {VALVE:?} (safety valve)"
+-                    );
+-                }
+                 let will_write = |seg: &std::sync::Arc<crate::host::HostList>,
+                                   wait: &crate::hold::ValueWait| {
+                     seg.will_write(wait)
+@@ -548,7 +540,7 @@ fn pump_ready_under_drain(why: Why) -> bool {
+                     }
+                     false
+                 };
+-                let item = held.take_ready_with_flights(
++                let mut item = held.take_ready_with_flights(
+                     &read_value,
+                     &fence,
+                     &will_write,
+@@ -558,6 +550,29 @@ fn pump_ready_under_drain(why: Why) -> bool {
+                     &mut in_flight_signal,
+                     &mut in_flight_write,
+                 );
++                if item.is_none() {
++                    let forced = held.force_older_than(VALVE);
++                    if !forced.is_empty() {
++                        for (queue, waits) in forced {
++                            account().forced += 1;
++                            tracing::warn!(
++                                queue = kind(queue),
++                                ?waits,
++                                "held work runs without its waits after {VALVE:?} (safety valve)"
++                            );
++                        }
++                        item = held.take_ready_with_flights(
++                            &read_value,
++                            &fence,
++                            &will_write,
++                            &can_join,
++                            coalesce_pieces(),
++                            &lane,
++                            &mut in_flight_signal,
++                            &mut in_flight_write,
++                        );
++                    }
++                }
+                 if item.is_none() && !held.is_empty() {
+                     start_held_timer();
+                 }
+@@ -1067,10 +1082,6 @@ fn pump_work(held: &mut Holding, why: Why) {
+     }
+     let Some(host) = crate::host::host() else { return };
+     let read = read_value;
+-    for (queue, waits) in held.force_older_than(VALVE) {
+-        account().forced += 1;
+-        tracing::warn!(queue = kind(queue), ?waits, "held work runs without its waits after {VALVE:?} (safety valve)");
+-    }
+     let fence = |f: usize| crate::fence::value(f as This);
+     let max_lists = join_lists();
+     let will_write = |seg: &std::sync::Arc<crate::host::HostList>, wait: &crate::hold::ValueWait| {
+@@ -1106,7 +1117,7 @@ fn pump_work(held: &mut Holding, why: Why) {
+         crate::fence::set(f as This, value);
+         crate::fence::let_go(f as This);
+     };
+-    let pumped = held.pump(&mut crate::hold::World {
++    let mut pumped = held.pump(&mut crate::hold::World {
+         read: &read,
+         fence: &fence,
+         will_write: &will_write,
+@@ -1115,6 +1126,33 @@ fn pump_work(held: &mut Holding, why: Why) {
+         run: &mut run,
+         signal: &mut signal,
+     });
++    if pumped.segments == 0 && !held.is_empty() {
++        let forced = held.force_older_than(VALVE);
++        if !forced.is_empty() {
++            for (queue, waits) in forced {
++                account().forced += 1;
++                tracing::warn!(
++                    queue = kind(queue),
++                    ?waits,
++                    "held work runs without its waits after {VALVE:?} (safety valve)"
++                );
++            }
++            let more = held.pump(&mut crate::hold::World {
++                read: &read,
++                fence: &fence,
++                will_write: &will_write,
++                can_join: &can_join,
++                coalesce: coalesce_pieces(),
++                run: &mut run,
++                signal: &mut signal,
++            });
++            pumped.pieces += more.pieces;
++            pumped.segments += more.segments;
++            pumped.unknown += more.unknown;
++            pumped.coalesced_bop_waits += more.coalesced_bop_waits;
++            pumped.hazard_splits += more.hazard_splits;
++        }
++    }
+     if pumped.segments > 0 || pumped.unknown > 0 {
+         let mut a = account();
+         a.pump += started.elapsed().saturating_sub(ran);
+-- 
+2.56.0
+
